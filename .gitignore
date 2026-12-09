@@ -1,0 +1,18 @@
+# 프로그램을 쓰면서 생기는 개인 자료입니다. 저장소에 올리지 마세요.
+manager_data/
+logs/
+staging/
+backups/
+private_papers/
+.trash/
+.news-trash/
+newsletters/*/
+newsletters/.*
+newsletters/automation.json
+newsletters/update_status.json
+newsletters/publication_history.json
+__pycache__/
+*.pyc
+.import-*/
+.write-*
+.DS_Store
