@@ -267,6 +267,78 @@ def _process_exited(pid):
         return False
 
 
+def _process_identity(pid):
+    """(image name in lower case, start time in epoch seconds) of a live process; None for what cannot be read."""
+    name = started = None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class Entry(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", wintypes.LONG), ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", wintypes.WCHAR * 260)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+        kernel.Process32FirstW.restype = kernel.Process32NextW.restype = wintypes.BOOL
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        kernel.GetProcessTimes.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        snapshot = kernel.CreateToolhelp32Snapshot(0x00000002, 0)  # the process list; needs no access to them
+        if snapshot and snapshot != wintypes.HANDLE(-1).value:
+            try:
+                entry = Entry()
+                entry.dwSize = ctypes.sizeof(Entry)
+                more = kernel.Process32FirstW(snapshot, ctypes.byref(entry))
+                while more:
+                    if entry.th32ProcessID == pid:
+                        name = entry.szExeFile.lower()
+                        break
+                    more = kernel.Process32NextW(snapshot, ctypes.byref(entry))
+            finally:
+                kernel.CloseHandle(snapshot)
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if kernel.GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
+                    ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+                    started = ticks / 10_000_000 - 11_644_473_600  # 100 ns units since 1601 -> epoch seconds
+            finally:
+                kernel.CloseHandle(handle)
+    else:
+        try:
+            started = os.stat(f"/proc/{pid}").st_mtime  # Linux; elsewhere it stays unknown
+        except OSError:
+            pass
+    return name, started
+
+
+def _previous_reader_running(prior_path, prior):
+    """True while the reader that wrote this record may still be finishing its work. After a reboot or a
+    forced stop the record stays and its process number is handed to some other program, so a live process
+    counts only when it can be that reader: the same interpreter, started before the record was written."""
+    pid = prior.get("pid")
+    if _process_exited(pid):
+        return False
+    name, started = _process_identity(pid)
+    expected = prior.get("exe")
+    if name is not None and (name != expected if isinstance(expected, str) and expected else not name.startswith("py")):
+        return False
+    try:
+        written = Path(prior_path).stat().st_mtime
+    except OSError:
+        return True
+    return started is None or started <= written + 2
+
+
 @contextmanager
 def reader_startup(engine_root, manager_root, root, data_dir, port, mobile):
     """Serialize binding and registration against stop/move, even for direct app.py."""
@@ -292,11 +364,12 @@ def reader_startup(engine_root, manager_root, root, data_dir, port, mobile):
         prior_path = runtime_path(registry, record["id"], port)
         if prior_path.exists():
             prior = read(prior_path, {})
-            if not _process_exited(prior.get("pid")):
+            if _previous_reader_running(prior_path, prior):
                 raise ValueError("이전 서버가 작업을 마치는 중입니다. 종료 확인 후 재개하세요.")
             prior_path.unlink()
         info = dict(id=record["id"], root=str(Path(root).resolve()), port=port, read_only=mobile,
-                    archive_id=archive_identifier(Path(root), actual), pid=os.getpid(), nonce=secrets.token_urlsafe(32))
+                    archive_id=archive_identifier(Path(root), actual), pid=os.getpid(),
+                    exe=Path(sys.executable).name.lower(), nonce=secrets.token_urlsafe(32))
         yield (registry, record, info)
 
 

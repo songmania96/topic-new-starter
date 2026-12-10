@@ -251,10 +251,21 @@ def validate_journal_eligibility(value: object, issue_day: object) -> list[str]:
     return errors
 
 
+_DEVICE_NAMES = frozenset(["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+                          + [stem + digit for stem in ("COM", "LPT") for digit in "0123456789¹²³"])
+
+
+def _device_name(segment: str) -> bool:
+    """Windows opens names such as CON.png or NUL.svg as devices (reading CON never returns) and drops
+    trailing dots and spaces, so such path parts are refused on every platform."""
+    return segment != segment.rstrip(". ") or segment.split(".", 1)[0].rstrip(" ").upper() in _DEVICE_NAMES
+
+
 def safe_relative(value: str) -> bool:
     # Cross-platform: reject Windows drives, backslashes and traversal as well.
     return (bool(value) and "\\" not in value and ":" not in value
-            and not value.startswith("/") and all(x not in {"", ".", ".."} for x in value.split("/")))
+            and not value.startswith("/")
+            and all(x not in {"", ".", ".."} and not _device_name(x) for x in value.split("/")))
 
 
 def confined(base: Path, relative: str) -> Path:
@@ -371,7 +382,7 @@ def validate_issue(issue: dict, *, archived: bool = False) -> list[str]:
             outside_priority = not isinstance(journal, str) or journal not in policy["journals"]
             if outside_priority and not (archived or policy["journal_expansion"]["enabled"]):
                 errors.append(prefix + "우선 저널 목록 밖이며 journal_expansion이 비활성 상태입니다.")
-            if outside_priority or "journal_eligibility" in a:
+            if (outside_priority and not archived) or "journal_eligibility" in a:
                 errors.extend(prefix + e for e in validate_journal_eligibility(a.get("journal_eligibility"), issue.get("date")))
             doi = normalize_doi(a.get("doi", "")) if isinstance(a.get("doi"), str) else ""
             if not DOI_RE.fullmatch(doi):
@@ -1183,6 +1194,23 @@ def handler_factory(data_dir: Path, token: str, *, read_only: bool = False,
     allowed_host = validate_mobile_host(allowed_host, read_only=read_only)
     https_port = validate_https_port(https_port)
     mobile_hosts = {mobile_authority(allowed_host, https_port)} if allowed_host else set()
+    owner_cache = {"key": None, "login": None}
+
+    def mobile_reader_allowed(headers) -> bool:
+        """Mobile listener: once the owner's Tailscale login is on record, only that login reads the archive.
+        Before that (no login saved yet) the Tailscale host check alone decides, as before."""
+        settings_path = reader_root / "config.json"
+        try:
+            stat = settings_path.stat()
+            key = (stat.st_mtime_ns, stat.st_size)
+            if owner_cache["key"] != key:
+                settings = read_json(settings_path).get("paper_chat", {})
+                login = settings.get("mobile_login") if isinstance(settings, dict) else None
+                owner_cache.update(key=key, login=login if isinstance(login, str) and login.strip() else None)
+        except (OSError, ValueError):
+            pass  # keep the last value that could be read
+        return owner_cache["login"] is None or headers.get_all("Tailscale-User-Login", []) == [owner_cache["login"]]
+
     if allowed_host and https_port == 443:
         mobile_hosts.add(allowed_host + ":443")
     config = read_json(ROOT / "config.json") if (ROOT / "config.json").is_file() else {}
@@ -1291,6 +1319,11 @@ def handler_factory(data_dir: Path, token: str, *, read_only: bool = False,
                 return self.json_response(403, {"error": "허용되지 않는 호스트입니다." if read_only else "localhost 요청만 허용합니다."})
             try:
                 path = unquote(urlsplit(self.path).path)
+                # Mobile listener with the owner's login on record: any other account gets the page shell and the
+                # listener's identity (the PC's own health checks read it), never the archive.
+                outsider = read_only and not mobile_reader_allowed(self.headers)
+                if outsider and path not in {"/", "/favicon.ico", "/api/config"} and not path.startswith("/static/"):
+                    return self.json_response(403, {"error": "이 보관함을 연결한 본인 Tailscale 계정의 기기에서만 볼 수 있습니다."})
                 if manager and manager.get(self, path):
                     return
                 if chat and self.path == "/api/paper-chat/options":
@@ -1298,6 +1331,8 @@ def handler_factory(data_dir: Path, token: str, *, read_only: bool = False,
                 if chat and self.path.partition("?")[0] == "/api/paper-chat/documents":
                     return chat.documents(self, "list")
                 if path == "/api/config":
+                    if outsider:
+                        return self.json_response(200, {**metadata, "application": "research-news-mobile"})
                     from generation import weekly_schedule, schedule_label
                     calendar, _ = weekly_schedule()
                     features = {"paper_chat_enabled": True} if chat and chat.authorized(self) else {}
@@ -1346,6 +1381,8 @@ def handler_factory(data_dir: Path, token: str, *, read_only: bool = False,
                     p = confined(data_dir, relative)
                     if p.suffix.lower() not in MEDIA_TYPES:
                         raise ValueError("허용되지 않는 이미지 형식입니다.")
+                    if not p.is_file():  # folders and device names are never opened
+                        raise FileNotFoundError(relative)
                     data = p.read_bytes()
                     if p.suffix.lower() == ".svg":
                         validate_svg(data.decode("utf-8"))

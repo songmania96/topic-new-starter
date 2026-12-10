@@ -36,7 +36,16 @@ def due(record: dict, now: dt.datetime | None = None) -> bool:
         return False
     spec, zone = calendar(record)
     current = (now or dt.datetime.now(UTC)).astimezone(zone)
-    return current.weekday() in spec["days"] and (current.hour, current.minute) >= (spec["hour"], spec["minute"])
+    if current.weekday() not in spec["days"] or (current.hour, current.minute) < (spec["hour"], spec["minute"]):
+        return False
+    # A schedule that was set or switched on after today's time starts with its next date, as the screen shows.
+    try:
+        changed = dt.datetime.fromisoformat(record.get("schedule_changed_at") or "")
+    except (TypeError, ValueError):
+        return True
+    if changed.tzinfo is None:
+        return True
+    return changed.astimezone(zone) <= dt.datetime.combine(current.date(), dt.time(spec["hour"], spec["minute"]), zone)
 
 
 def next_due(record: dict, now: dt.datetime | None = None) -> str | None:

@@ -147,6 +147,16 @@ def check_managed_launch(root, *, mobile=False):
             raise ValueError("보관함이 중지되어 있습니다. 기본 관리 화면에서 재개하세요.")
 
 
+def _last_error(log) -> str:
+    """The reader's own last error line in the launcher log, so the window shows the reason as well."""
+    try:
+        log.flush()
+        lines = Path(log.name).read_text(encoding="utf-8", errors="replace").splitlines()
+    except (AttributeError, OSError, TypeError, ValueError):
+        return ""
+    return next((line.strip() for line in reversed(lines[-40:]) if line.startswith("오류:")), "")
+
+
 def start_or_reuse(ports, data_dir, log):
     available = []
     for port in ports:
@@ -177,7 +187,9 @@ def start_or_reuse(ports, data_dir, log):
             if same_archive(url, data_dir, ROOT):
                 return url, None
             if port_available(port):
-                raise RuntimeError(f"보관함 서버를 시작하지 못했습니다. 종료 코드: {child.returncode}")
+                reason = _last_error(log)
+                raise RuntimeError(f"보관함 서버를 시작하지 못했습니다. 종료 코드: {child.returncode}"
+                                   + (f"\n{reason}" if reason else ""))
         except BaseException:
             stop_child(child)
             raise

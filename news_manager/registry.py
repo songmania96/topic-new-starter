@@ -21,6 +21,40 @@ from . import brief as research_brief, claude_engine
 DEFAULT_NEWS_MODEL, DEFAULT_NEWS_EFFORT = claude_engine.DEFAULT_MODEL, claude_engine.DEFAULT_EFFORT
 
 DEFAULT_SCHEDULE = dict(weekdays=[0, 2, 4], hour=9, minute=0, timezone="Asia/Seoul", enabled=False)
+# Written into each added library as 실행_Windows.bat and 모바일_열람_시작.bat. It finds Python in the same order
+# as the main launcher (py -3, python, then known install folders) and accepts 3.10 or newer only. ASCII text.
+LIBRARY_LAUNCHER = ('@echo off\r\n'
+                    'setlocal DisableDelayedExpansion\r\n'
+                    'cd /d "%USERPROFILE%"\r\n'
+                    'set "PY_EXE="\r\n'
+                    'set "PY_ARGS="\r\n'
+                    'if defined CO2_NEWS_PYTHON call :try_python "%CO2_NEWS_PYTHON%" ""\r\n'
+                    'if defined PY_EXE goto run\r\n'
+                    'call :try_python "py" "-3"\r\n'
+                    'if defined PY_EXE goto run\r\n'
+                    'call :try_python "python" ""\r\n'
+                    'if defined PY_EXE goto run\r\n'
+                    'call :try_python "%USERPROFILE%\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\python\\python.exe" ""\r\n'
+                    'if defined PY_EXE goto run\r\n'
+                    'for /d %%D in ("%LOCALAPPDATA%\\Programs\\Python\\Python3*") do if not defined PY_EXE call :try_python "%%~fD\\python.exe" ""\r\n'
+                    'if defined PY_EXE goto run\r\n'
+                    'echo.\r\n'
+                    'echo Python 3.10 or newer could not be started.\r\n'
+                    'echo Install Python from python.org, then open this file again.\r\n'
+                    'pause\r\n'
+                    'exit /b 1\r\n'
+                    '\r\n'
+                    ':try_python\r\n'
+                    'if "%~1"=="" exit /b 1\r\n'
+                    '"%~1" %~2 -X utf8 -I -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)" >nul 2>&1\r\n'
+                    'if errorlevel 1 exit /b 1\r\n'
+                    'set "PY_EXE=%~1"\r\n'
+                    'set "PY_ARGS=%~2"\r\n'
+                    'exit /b 0\r\n'
+                    '\r\n'
+                    ':run\r\n'
+                    '"%PY_EXE%" %PY_ARGS% -X utf8 "%~dp0start.py" {mode} %*\r\n'
+                    'if errorlevel 1 pause\r\n')
 MODEL_BLOCK_START = "<!-- news-manager:model:start -->"
 MODEL_BLOCK_END = "<!-- news-manager:model:end -->"
 
@@ -120,8 +154,8 @@ def schedule(value):
     if zone not in {"Asia/Seoul", "UTC"}:
         try:
             ZoneInfo(zone)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError("이 PC에서 사용할 수 없는 시간대입니다.") from exc
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ValueError("이 PC에서 사용할 수 없는 시간대입니다. Windows 기본 설치의 Python에서는 Asia/Seoul과 UTC만 쓸 수 있습니다.") from exc
     result["weekdays"] = sorted(days)
     return result
 
@@ -394,14 +428,8 @@ class Registry:
                    'args = [x for x in sys.argv[1:] if x != "--mobile"]\n'
                    'raise SystemExit(subprocess.call([sys.executable, "-X", "utf8", str(engine / mode), "--library-root", str(root), *args], cwd=engine))\n')
         (root / "start.py").write_text(starter, encoding="utf-8")
-        batch = ('@echo off\r\nsetlocal DisableDelayedExpansion\r\n'
-                 'cd /d "%USERPROFILE%"\r\n'
-                 'set "READER_PY=%USERPROFILE%\\.cache\\codex-runtimes\\codex-primary-runtime\\dependencies\\python\\python.exe"\r\n'
-                 'if not exist "%READER_PY%" set "READER_PY=python"\r\n'
-                 '"%READER_PY%" -X utf8 "%~dp0start.py" {mode} %*\r\n'
-                 'if errorlevel 1 pause\r\n')
         for name, mode in (("실행_Windows.bat", ""), ("모바일_열람_시작.bat", "--mobile")):
-            (root / name).write_bytes(batch.format(mode=mode).encode("ascii"))
+            (root / name).write_bytes(LIBRARY_LAUNCHER.format(mode=mode).encode("ascii"))
 
     def setup(self, identifier, value, *, brief_sha256=None):
         with self.operation_lock(identifier):
@@ -555,6 +583,9 @@ class Registry:
             config = read(root / "config.json", {})
             config["schedule"] = {k: v for k, v in spec.items() if k != "enabled"}
             write(root / "config.json", config)
+            # scheduler.due() skips today when the days, time or switch changed after today's time.
+            if any((record.get("schedule") or {}).get(key) != spec[key] for key in ("weekdays", "hour", "minute", "timezone", "enabled")):
+                record["schedule_changed_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             record["schedule"] = spec
             self._save(records)
             data_dir = root / config.get("data_dir", "newsletters")

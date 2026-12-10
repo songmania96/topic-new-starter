@@ -182,6 +182,9 @@ def page_date(value) -> str | None:
         return None
 
 
+_PLAIN_NETLOC = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?")
+
+
 def url_problem(url):
     """(reason, host): why an address may not be opened in the user's browser at all (None when it is a plain
     public https address), and its lower-case host. The site lists are checked by the callers."""
@@ -195,6 +198,12 @@ def url_problem(url):
         return "https 주소만 열 수 있습니다.", ""
     if parts.username or parts.password or "@" in parts.netloc:
         return "계정 정보가 들어간 주소는 열 수 없습니다.", ""
+    # A browser reads a backslash as "/" and resolves "." and ".." path parts before it connects. The host and
+    # path approved here must be the ones the browser really opens, so such addresses are refused.
+    if "\\" in url or not _PLAIN_NETLOC.fullmatch(parts.netloc):
+        return "주소의 호스트 형식이 올바르지 않습니다.", ""
+    if any(part in (".", "..") for part in urllib.parse.unquote(parts.path).split("/")):
+        return "주소 경로에 '.' 또는 '..' 부분이 있어 열 수 없습니다.", ""
     try:
         port = parts.port
     except ValueError:
@@ -780,6 +789,12 @@ class ToolHost:
         except ego_tasks.Unavailable as error:
             raise ToolError(str(error)) from None
         record["status"] = page.get("status")
+        final = page.get("final_url") if isinstance(page.get("final_url"), str) and page.get("final_url") else url
+        if page.get("ok") and unsafe_url(final):
+            # Redirected off the allowed sites: nothing of that page is passed on or counted as read.
+            record["status"] = "redirected_outside"
+            return {"url": url, "final_url": final[:500], "status": "redirected_outside",
+                    "note": "허용 목록 밖의 사이트로 이동해 내용을 읽지 않았습니다. 출판사·DOI 주소나 paper_details를 쓰세요."}
         if page.get("ok"):  # only pages that really loaded count as read
             before = len(self._order)
             self._mark_opened(url)

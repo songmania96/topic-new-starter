@@ -20,6 +20,8 @@ import xml.etree.ElementTree as ET
 
 from . import ego_tasks
 
+WINDOWS = os.name == "nt"
+
 # Edge can relaunch itself and return at once while the relaunched browser renders (seen on
 # 2026-12-03 with an Edge update pending): wait for a whole screenshot, then for the profile release.
 RENDER_WAIT_SECONDS = 40
@@ -52,6 +54,16 @@ def _release_profile(path: Path) -> bool:
     return True
 
 
+def _unix_browsers() -> list[Path]:
+    """Usual macOS and Linux places of a Chromium-family browser. The author ran the program on Windows only."""
+    found = [Path(path) for path in ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                     "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                                     "/Applications/Chromium.app/Contents/MacOS/Chromium")]
+    found.extend(Path(item) for item in map(shutil.which, ("google-chrome", "google-chrome-stable", "chromium",
+                                                           "chromium-browser", "microsoft-edge")) if item)
+    return found
+
+
 def browser_executable() -> str:
     candidates = []
     for variable in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"):
@@ -59,6 +71,8 @@ def browser_executable() -> str:
         if base:
             candidates.extend((Path(base) / "Microsoft/Edge/Application/msedge.exe",
                                Path(base) / "Google/Chrome/Application/chrome.exe"))
+    if not WINDOWS:
+        candidates.extend(_unix_browsers())
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)

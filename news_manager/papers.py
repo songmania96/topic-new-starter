@@ -250,9 +250,28 @@ def _text(node):
 
 # --------------------------------------------------------------------------- Elsevier (official API)
 
+ELSEVIER_API = "https://api.elsevier.com/"
+
+
+class _KeyStaysOnApiHost(urllib.request.HTTPRedirectHandler):
+    """urllib repeats every request header after a redirect. Redirects are followed over https only, and the
+    API key is dropped when the next address is not the official API host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            return None
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not newurl.startswith(ELSEVIER_API):
+            for name in [name for name in new.headers if name.lower() == "x-els-apikey"]:
+                del new.headers[name]
+        return new
+
+
 def _elsevier_get(url, key, accept, max_bytes, urlopen=None, timeout=90):
+    if not url.startswith(ELSEVIER_API):
+        raise ElsevierError(400, "OFF_HOST")  # the key goes to the official API host only
     request = urllib.request.Request(url, headers={"X-ELS-APIKey": key, "Accept": accept, "User-Agent": USER_AGENT})
-    opener = urlopen or urllib.request.urlopen
+    opener = urlopen or urllib.request.build_opener(_KeyStaysOnApiHost()).open
     for attempt in range(3):
         try:
             with opener(request, timeout=timeout) as response:
